@@ -13,14 +13,21 @@ namespace BLHTFX
     internal static class Policy
     {
         // Re-allowed (harmless: value math / LINQ-to-objects helpers used by legacy weapon packs).
-        private static readonly string[] BuiltInAllowPrefixes =
-        {
-            "System.Data.SqlTypes.",        // SqlInt32/SqlSingle/... math used for ammo counters etc.
-        };
+        private static readonly string[] BuiltInAllowPrefixes = Array.Empty<string>();
 
+        // Explicit list on purpose: SqlTypes also contains SqlXml / SqlBytes / SqlChars (stream wrappers).
         private static readonly HashSet<string> BuiltInAllowExact = new(StringComparer.Ordinal)
         {
             "System.Linq.Enumerable",       // LINQ over in-memory collections, no code execution
+            "System.Data.SqlTypes.SqlBoolean",
+            "System.Data.SqlTypes.SqlByte",
+            "System.Data.SqlTypes.SqlInt16",
+            "System.Data.SqlTypes.SqlInt32",
+            "System.Data.SqlTypes.SqlInt64",
+            "System.Data.SqlTypes.SqlSingle",
+            "System.Data.SqlTypes.SqlDouble",
+            "System.Data.SqlTypes.SqlDecimal",
+            "System.Data.SqlTypes.SqlMoney",
         };
 
         // Hard deny: can NEVER be re-opened, not even through the config file.
@@ -102,7 +109,7 @@ namespace BLHTFX
                 if (e.Length == 0) continue;
                 bool prefix = e.EndsWith(".*", StringComparison.Ordinal);
                 var name = prefix ? e.Substring(0, e.Length - 1) : e; // keep trailing '.'
-                if (IsHardDenied(prefix ? name.TrimEnd('.') : name) || IsHardDenied(name))
+                if (IsHardDenied(prefix ? name.TrimEnd('.') : name) || IsHardDenied(name) || (prefix && name.Split('.').Length < 3))
                 {
                     log($"[security] refused config entry '{e}' (dangerous namespace, stays blocked)");
                     continue;

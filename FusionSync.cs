@@ -1,12 +1,14 @@
-// BLHTFX — Copyright (c) 2026 Hanchik. MIT License (see LICENSE).
+// BLHTFX - Copyright (c) 2026 Hanchik. MIT License (see LICENSE).
 // Fusion integration. Only touched when LabFusion is installed.
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using HarmonyLib;
+using Il2CppInterop.Runtime;
 using Il2CppSLZ.Marrow;
 using LabFusion.Entities;
 using LabFusion.Marrow.Extenders;
@@ -23,213 +25,302 @@ namespace BLHTFX
 {
     internal static class FusionSync
     {
-        internal const string MetadataKey = "BLHTFX";
-        internal const int MaxJsonLength = 8192;
+        const string Key = "BLHTFX";
+        internal const int MaxJson = 8192;
+        internal const int MaxRefs = 16;
+        internal const char RefSep = '\u001f';
 
-        [ThreadStatic] internal static bool Applying;
+        [ThreadStatic] static bool applying;
 
-        // last state sent per (entity id, gun index, kind): resent to players that join later
-        internal static readonly Dictionary<(ushort, byte, byte), GunStateData> LastSent = new();
+        static readonly Dictionary<(ushort, byte, byte), GunStateData> sent = new();
+        static readonly Dictionary<string, UnityEngine.Object> assetCache = new();
 
-        private static readonly Regex InstanceIdRx = new("\\{\"instanceID\":(-?\\d+)\\}", RegexOptions.Compiled);
-        private static readonly Dictionary<string, UnityEngine.Object> AssetCache = new();
+        static readonly Regex refRx = new(@"\{\s*""instanceID""\s*:\s*(-?\d+)\s*\}");
+        static readonly Regex rawRef = new(@"""instanceID""\s*:\s*-?\d");
+        static readonly string[] eventFields = { "_PersistentCalls", "_PersistentArguments", "_MethodName", "_Target" };
 
-        internal static void Init(HarmonyLib.Harmony harmony)
+        static readonly HashSet<string> assetTypes = new()
+        {
+            "UnityEngine.AudioClip", "UnityEngine.Material", "UnityEngine.Mesh",
+            "UnityEngine.Texture", "UnityEngine.Texture2D", "UnityEngine.Sprite", "UnityEngine.AnimationClip",
+        };
+
+        static bool checkQueued, resendQueued;
+
+        internal static void Init(HarmonyLib.Harmony h)
         {
             ModuleManager.RegisterModule<BLHTFXModule>();
+            LocalPlayer.Metadata.Metadata.TrySetMetadata(Key, Main.Version);
 
-            // advertise that we have the mod (synced to everyone by Fusion, works even if the host lacks BLHTFX)
-            LocalPlayer.Metadata.Metadata.TrySetMetadata(MetadataKey, Main.Version);
-
-            var target = typeof(JsonUtility).GetMethod("FromJsonInternal", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-            if (target != null)
-                harmony.Patch(target, postfix: new HarmonyMethod(typeof(FusionSync).GetMethod(nameof(FromJsonPostfix), BindingFlags.NonPublic | BindingFlags.Static)));
-            else
-                Main.Log.Warning("JsonUtility.FromJsonInternal not found, gun state sync disabled");
-
-            MultiplayerHooking.OnJoinedServer += OnServerSession;
-            MultiplayerHooking.OnStartedServer += OnServerSession;
-            MultiplayerHooking.OnPlayerJoined += OnPlayerJoined;
-            MultiplayerHooking.OnDisconnected += () => LastSent.Clear();
-
-            Main.Log.Msg("Fusion sync enabled (gun state + BLHTFX presence check)");
-        }
-
-        // ---------------- sending ----------------
-        private static void FromJsonPostfix(string __0, Il2CppSystem.Object __1)
-        {
-            if (Applying || __1 == null || string.IsNullOrEmpty(__0) || __0.Length > MaxJsonLength) return;
-            try
+            var fromJson = typeof(JsonUtility).GetMethod("FromJsonInternal", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            if (fromJson == null)
             {
-                if (!NetworkInfo.HasServer) return;
-
-                Gun gun = null;
-                byte kind;
-                var asGun = __1.TryCast<Gun>();
-                if (asGun != null) { gun = asGun; kind = 0; }
-                else
-                {
-                    var sfx = __1.TryCast<GunSFX>();
-                    if (sfx == null) return;
-                    gun = sfx.GetComponentInParent<Gun>() ?? sfx.GetComponent<Gun>();
-                    kind = 1;
-                }
-                if (gun == null) return;
-
-                var entity = GunExtender.Cache.Get(gun);
-                if (entity == null || !entity.IsOwner) return;
-                var ext = entity.GetExtender<GunExtender>();
-                var idx = ext?.GetIndex(gun);
-                if (!idx.HasValue || idx.Value > byte.MaxValue) return;
-
-                if (!EncodeRefs(__0, gun.transform.root, out string json, out string[] refs)) return;
-
-                var data = new GunStateData { EntityId = entity.ID, GunIndex = (byte)idx.Value, Kind = kind, Json = json, Refs = refs };
-                var key = (entity.ID, data.GunIndex, kind);
-                if (LastSent.TryGetValue(key, out var prev) && prev.Json == json && prev.Refs.SequenceEqual(refs)) return;
-                LastSent[key] = data;
-
-                MessageRelay.RelayModule<GunStateMessage, GunStateData>(data, CommonMessageRoutes.ReliableToOtherClients);
+                Main.Log.Warning("JsonUtility.FromJsonInternal is gone, gun state won't sync");
             }
-            catch (Exception e) { Main.Log.Warning("gun state send failed: " + e.Message); }
+            else
+            {
+                h.Patch(fromJson, postfix: new HarmonyMethod(typeof(FusionSync).GetMethod(nameof(OnJson), BindingFlags.NonPublic | BindingFlags.Static)));
+            }
+
+            MultiplayerHooking.OnJoinedServer += QueueCheck;
+            MultiplayerHooking.OnStartedServer += QueueCheck;
+            MultiplayerHooking.OnPlayerJoined += _ => { QueueCheck(); QueueResend(); };
+            MultiplayerHooking.OnDisconnected += () => sent.Clear();
+
+            Main.Log.Msg("fusion sync is on");
         }
 
-        /// JsonUtility writes object references as {"instanceID":N}; ids differ per game, so send what they point at.
-        private static bool EncodeRefs(string json, Transform root, out string outJson, out string[] refs)
+        internal static bool LooksUnsafe(string json)
+        {
+            if (rawRef.IsMatch(json)) return true;
+            foreach (var f in eventFields)
+                if (json.Contains(f, StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        static void OnJson(string __0, Il2CppSystem.Object __1)
+        {
+            if (applying || __1 == null || !NetworkInfo.HasServer) return;
+
+            byte kind = 0;
+            var gun = __1.TryCast<Gun>();
+            if (gun == null)
+            {
+                var sfx = __1.TryCast<GunSFX>();
+                if (sfx == null) return;
+
+                gun = sfx.GetComponentInParent<Gun>();
+                kind = 1;
+            }
+
+            if (gun == null || string.IsNullOrEmpty(__0) || __0.Length > MaxJson) return;
+
+            var ent = GunExtender.Cache.Get(gun);
+            if (ent == null || !ent.IsOwner) return;
+
+            var idx = ent.GetExtender<GunExtender>().GetIndex(gun);
+            if (idx is null or > 255) return;
+
+            if (!Pack(__0, gun.transform.root, out var json, out var refs)) return;
+
+            var st = new GunStateData { Id = ent.ID, Index = (byte)idx.Value, Kind = kind, Json = json, Refs = refs };
+            var key = (ent.ID, st.Index, kind);
+
+            if (sent.TryGetValue(key, out var last) && last.Json == json && last.Refs == refs) return;
+            sent[key] = st;
+
+            MessageRelay.RelayModule<GunStateMessage, GunStateData>(st, CommonMessageRoutes.ReliableToOtherClients);
+        }
+
+        static bool Pack(string json, Transform root, out string outJson, out string refs)
         {
             var list = new List<string>();
-            bool ok = true;
-            outJson = InstanceIdRx.Replace(json, m =>
+            var ok = true;
+
+            outJson = refRx.Replace(json, m =>
             {
-                int id = int.Parse(m.Groups[1].Value);
-                if (id == 0) return m.Value;
-                var obj = UnityEngine.Object.FindObjectFromInstanceID(id);
-                if (obj == null) { ok = false; return m.Value; }
-                string typeName = obj.GetIl2CppType().AssemblyQualifiedName;
-                string path = "";
-                var go = obj.TryCast<GameObject>();
-                var comp = go == null ? obj.TryCast<Component>() : null;
-                var tr = go != null ? go.transform : comp?.transform;
-                if (tr != null)
+                var id = int.Parse(m.Groups[1].Value);
+                if (id == 0) return m.Value.Replace(" ", "");
+
+                var o = UnityEngine.Object.FindObjectFromInstanceID(id);
+                if (o == null)
                 {
-                    if (tr.root != root) { ok = false; return m.Value; } // outside the gun: can't map
-                    path = PathOf(tr, root);
+                    ok = false;
+                    return m.Value;
                 }
-                list.Add(typeName + "|" + obj.name + "|" + (tr != null ? "1" : "0") + "|" + path);
+
+                var typeName = o.GetIl2CppType().FullName;
+                var tr = o.TryCast<GameObject>()?.transform ?? o.TryCast<Component>()?.transform;
+
+                if (tr == null && !assetTypes.Contains(typeName))
+                {
+                    ok = false;
+                    return m.Value;
+                }
+
+                if (tr != null && tr.root != root)
+                {
+                    ok = false;
+                    return m.Value;
+                }
+
+                var where = tr == null ? "" : PathTo(tr, root);
+                list.Add(o.GetIl2CppType().AssemblyQualifiedName + "|" + o.name + "|" + (tr != null ? "1" : "0") + "|" + where);
                 return "{\"instanceID\":\"@" + (list.Count - 1) + "\"}";
             });
-            refs = list.ToArray();
-            return ok;
+
+            refs = string.Join(RefSep, list);
+
+            if (!ok || list.Count > MaxRefs) return false;
+
+            var check = outJson.Replace("{\"instanceID\":0}", "");
+            return !LooksUnsafe(check);
         }
 
-        private static string PathOf(Transform t, Transform root)
+        static string PathTo(Transform t, Transform root)
         {
             var parts = new List<string>();
-            while (t != null && t != root) { parts.Add(t.name); t = t.parent; }
+            for (; t != null && t != root; t = t.parent)
+                parts.Add(t.name);
+
             parts.Reverse();
             return string.Join("/", parts);
         }
 
-        // ---------------- receiving ----------------
-        internal static void Apply(GunStateData data)
+        internal static void Apply(GunStateData st, string[] refs)
         {
-            var entity = NetworkEntityManager.IDManager.RegisteredEntities.GetEntity(data.EntityId);
-            var ext = entity?.GetExtender<GunExtender>();
-            var gun = ext?.GetComponent(data.GunIndex);
+            var gun = NetworkEntityManager.IDManager.RegisteredEntities.GetEntity(st.Id)?
+                .GetExtender<GunExtender>()?.GetComponent(st.Index);
             if (gun == null) return;
 
-            Il2CppSystem.Object target = data.Kind == 0 ? gun : (Il2CppSystem.Object)(gun.gunSFX ?? gun.GetComponentInChildren<GunSFX>());
-            if (target == null) return;
+            Il2CppSystem.Object target = gun;
+            if (st.Kind == 1)
+            {
+                var sfx = gun.gunSFX ? gun.gunSFX : gun.GetComponentInChildren<GunSFX>();
+                if (sfx == null) return;
+                target = sfx;
+            }
 
             var root = gun.transform.root;
-            var json = data.Json;
-            for (int i = 0; i < data.Refs.Length; i++)
+            var json = st.Json;
+
+            for (int i = 0; i < refs.Length; i++)
             {
-                var obj = ResolveRef(data.Refs[i], root);
-                if (obj == null) { Main.Log.Warning("gun state: couldn't resolve " + data.Refs[i]); return; }
-                json = json.Replace("{\"instanceID\":\"@" + i + "\"}", "{\"instanceID\":" + obj.GetInstanceID() + "}");
-            }
-
-            Applying = true;
-            try { JsonUtility.FromJsonOverwrite(json, target); }
-            finally { Applying = false; }
-        }
-
-        private static UnityEngine.Object ResolveRef(string r, Transform root)
-        {
-            var p = r.Split('|');
-            if (p.Length < 4) return null;
-            var type = Il2CppSystem.Type.GetType(p[0], false);
-            if (type == null) return null;
-            if (p[2] == "1")
-            {
-                var tr = string.IsNullOrEmpty(p[3]) ? root : root.Find(p[3]);
-                if (tr == null) return null;
-                if (type.FullName == "UnityEngine.GameObject") return tr.gameObject;
-                if (type.FullName == "UnityEngine.Transform") return tr;
-                return tr.GetComponent(type);
-            }
-            string key = p[0] + "|" + p[1];
-            if (AssetCache.TryGetValue(key, out var cached) && cached != null) return cached;
-            foreach (var o in Resources.FindObjectsOfTypeAll(type))
-                if (o != null && o.name == p[1]) { AssetCache[key] = o; return o; }
-            return null;
-        }
-
-        // ---------------- presence check ----------------
-        private static void OnServerSession() => MelonCoroutines.Start(CheckPresenceLater(8f));
-
-        private static void OnPlayerJoined(PlayerID id)
-        {
-            MelonCoroutines.Start(CheckPresenceLater(8f));
-            // resend states of guns we own so the newcomer sees the same fire mode / suppressor
-            MelonCoroutines.Start(ResendLater(5f));
-        }
-
-        private static System.Collections.IEnumerator ResendLater(float delay)
-        {
-            float t = 0; while (t < delay) { t += Time.unscaledDeltaTime; yield return null; }
-            if (!NetworkInfo.HasServer) yield break;
-            foreach (var kv in LastSent.ToArray())
-            {
-                var e = NetworkEntityManager.IDManager.RegisteredEntities.GetEntity(kv.Key.Item1);
-                if (e == null || !e.IsOwner) { LastSent.Remove(kv.Key); continue; }
-                try { MessageRelay.RelayModule<GunStateMessage, GunStateData>(kv.Value, CommonMessageRoutes.ReliableToOtherClients); } catch { }
-            }
-        }
-
-        private static System.Collections.IEnumerator CheckPresenceLater(float delay)
-        {
-            float t = 0; while (t < delay) { t += Time.unscaledDeltaTime; yield return null; }
-            if (!NetworkInfo.HasServer) yield break;
-            var missing = new List<string>();
-            foreach (var id in PlayerIDManager.PlayerIDs.ToArray())
-            {
-                if (id == null || id.IsMe || !id.Metadata.IsValid) continue;
-                if (!id.Metadata.Metadata.TryGetMetadata(MetadataKey, out _))
+                var o = Resolve(refs[i], root);
+                if (o == null)
                 {
-                    string n = id.Metadata.Nickname.GetValueOrEmpty();
-                    if (string.IsNullOrEmpty(n)) n = id.Metadata.Username.GetValueOrEmpty();
-                    missing.Add(string.IsNullOrEmpty(n) ? "#" + id.SmallID : n);
+                    Main.Log.Warning($"gun {st.Id}: can't find '{refs[i]}' here, skipping that update");
+                    return;
                 }
+
+                json = json.Replace("{\"instanceID\":\"@" + i + "\"}", "{\"instanceID\":" + o.GetInstanceID() + "}");
             }
-            if (missing.Count == 0) yield break;
-            string list = string.Join(", ", missing);
-            Main.Log.Warning("players without BLHTFX: " + list);
+
+            if (json.Contains("\"@", StringComparison.Ordinal)) return;
+
+            applying = true;
             try
             {
-                Notifier.Send(new Notification
-                {
-                    Title = "BLHTFX",
-                    Message = $"No BLHTFX: {list}. Modded guns may look broken for them.",
-                    Type = NotificationType.WARNING,
-                    PopupLength = 6f,
-                    SaveToMenu = false,
-                    ShowPopup = true,
-                    Tag = "BLHTFX_Missing",
-                });
+                JsonUtility.FromJsonOverwrite(json, target);
             }
-            catch { }
+            finally
+            {
+                applying = false;
+            }
+        }
+
+        static UnityEngine.Object Resolve(string r, Transform root)
+        {
+            var p = r.Split('|', 4);
+            if (p.Length != 4) return null;
+
+            var type = Il2CppSystem.Type.GetType(p[0], false);
+            if (type == null) return null;
+
+            if (p[2] == "1")
+            {
+                var tr = p[3].Length == 0 ? root : root.Find(p[3]);
+                if (tr == null) return null;
+
+                if (type.FullName == "UnityEngine.GameObject") return tr.gameObject;
+                if (type.FullName == "UnityEngine.Transform") return tr;
+                if (!Il2CppType.Of<Component>().IsAssignableFrom(type)) return null;
+
+                return tr.GetComponent(type);
+            }
+
+            if (!assetTypes.Contains(type.FullName)) return null;
+
+            var key = type.FullName + "|" + p[1];
+            if (assetCache.TryGetValue(key, out var cached))
+                return cached;
+
+            UnityEngine.Object found = null;
+            foreach (var o in Resources.FindObjectsOfTypeAll(type))
+            {
+                if (o != null && o.name == p[1])
+                {
+                    found = o;
+                    break;
+                }
+            }
+
+            assetCache[key] = found;
+            return found;
+        }
+
+        static void QueueCheck()
+        {
+            if (checkQueued) return;
+            checkQueued = true;
+            MelonCoroutines.Start(CheckLater());
+        }
+
+        static void QueueResend()
+        {
+            if (resendQueued) return;
+            resendQueued = true;
+            MelonCoroutines.Start(ResendLater());
+        }
+
+        static IEnumerator Wait(float sec)
+        {
+            for (float t = 0; t < sec; t += Time.unscaledDeltaTime)
+                yield return null;
+        }
+
+        static IEnumerator ResendLater()
+        {
+            yield return Wait(5);
+            resendQueued = false;
+
+            if (!NetworkInfo.HasServer) yield break;
+
+            foreach (var key in sent.Keys.ToArray())
+            {
+                var e = NetworkEntityManager.IDManager.RegisteredEntities.GetEntity(key.Item1);
+                if (e == null || !e.IsOwner)
+                {
+                    sent.Remove(key);
+                    continue;
+                }
+
+                MessageRelay.RelayModule<GunStateMessage, GunStateData>(sent[key], CommonMessageRoutes.ReliableToOtherClients);
+            }
+        }
+
+        static IEnumerator CheckLater()
+        {
+            yield return Wait(8);
+            checkQueued = false;
+
+            if (!NetworkInfo.HasServer) yield break;
+
+            var without = new List<string>();
+            foreach (var id in PlayerIDManager.PlayerIDs.ToArray())
+            {
+                if (id.IsMe || !id.Metadata.IsValid) continue;
+                if (id.Metadata.Metadata.TryGetMetadata(Key, out _)) continue;
+
+                var nick = id.Metadata.Nickname.GetValueOrEmpty();
+                if (nick.Length == 0) nick = id.Metadata.Username.GetValueOrEmpty();
+                without.Add(nick.Length == 0 ? "#" + id.SmallID : nick);
+            }
+
+            if (without.Count == 0) yield break;
+
+            var who = string.Join(", ", without);
+            Main.Log.Warning("these players don't have BLHTFX: " + who);
+
+            Notifier.Send(new Notification
+            {
+                Title = "BLHTFX",
+                Message = $"No BLHTFX: {who}. Modded guns may look broken for them.",
+                Type = NotificationType.WARNING,
+                PopupLength = 6f,
+                SaveToMenu = false,
+                Tag = "BLHTFX_Missing",
+            });
         }
     }
 
@@ -240,26 +331,23 @@ namespace BLHTFX
         public override Version Version => new(Main.Version);
         public override ConsoleColor Color => ConsoleColor.DarkYellow;
 
-        protected override void OnModuleRegistered()
-        {
-            ModuleMessageManager.RegisterHandler<GunStateMessage>();
-        }
+        protected override void OnModuleRegistered() => ModuleMessageManager.RegisterHandler<GunStateMessage>();
     }
 
     public class GunStateData : INetSerializable
     {
-        public ushort EntityId;
-        public byte GunIndex;
-        public byte Kind; // 0 = Gun, 1 = GunSFX
+        public ushort Id;
+        public byte Index;
+        public byte Kind;
         public string Json;
-        public string[] Refs;
+        public string Refs;
 
-        public int? GetSize() => sizeof(ushort) + 2 + Encoding.UTF8.GetByteCount(Json ?? "") + 8 + (Refs?.Sum(r => Encoding.UTF8.GetByteCount(r) + 4) ?? 0) + 8;
+        public int? GetSize() => 16 + Encoding.UTF8.GetByteCount(Json ?? "") + Encoding.UTF8.GetByteCount(Refs ?? "");
 
         public void Serialize(INetSerializer s)
         {
-            s.SerializeValue(ref EntityId);
-            s.SerializeValue(ref GunIndex);
+            s.SerializeValue(ref Id);
+            s.SerializeValue(ref Index);
             s.SerializeValue(ref Kind);
             s.SerializeValue(ref Json);
             s.SerializeValue(ref Refs);
@@ -269,20 +357,47 @@ namespace BLHTFX
     [Net.SkipHandleWhileLoading]
     public class GunStateMessage : ModuleMessageHandler
     {
-        protected override void OnHandleMessage(ReceivedMessage received)
+        static readonly Dictionary<byte, (float window, int count)> rate = new();
+
+        protected override void OnHandleMessage(ReceivedMessage msg)
         {
-            var data = received.ReadData<GunStateData>();
-            if (data == null || data.Kind > 1 || data.Json == null || data.Json.Length > FusionSync.MaxJsonLength) return;
-            data.Refs ??= Array.Empty<string>();
-            if (data.Refs.Length > 64) return;
+            if (!msg.Sender.HasValue) return;
+            var from = msg.Sender.Value;
 
-            // only accept state for a gun owned by the sender
-            var entity = NetworkEntityManager.IDManager.RegisteredEntities.GetEntity(data.EntityId);
-            if (entity == null) return;
-            if (received.Sender.HasValue && entity.HasOwner && entity.OwnerID.SmallID != received.Sender.Value) return;
+            if (TooMany(from)) return;
 
-            try { FusionSync.Apply(data); }
-            catch (Exception e) { Main.Log.Warning("gun state apply failed: " + e.Message); }
+            var st = msg.ReadData<GunStateData>();
+            if (st?.Json == null || st.Kind > 1 || st.Json.Length > FusionSync.MaxJson) return;
+            if ((st.Refs?.Length ?? 0) > FusionSync.MaxJson) return;
+
+            var refs = string.IsNullOrEmpty(st.Refs) ? Array.Empty<string>() : st.Refs.Split(FusionSync.RefSep);
+            if (refs.Length > FusionSync.MaxRefs) return;
+
+            if (FusionSync.LooksUnsafe(st.Json.Replace("{\"instanceID\":0}", ""))) return;
+
+            var ent = NetworkEntityManager.IDManager.RegisteredEntities.GetEntity(st.Id);
+            if (ent == null || !ent.HasOwner || ent.OwnerID.SmallID != from) return;
+
+            try
+            {
+                FusionSync.Apply(st, refs);
+            }
+            catch (Exception ex)
+            {
+                Main.Log.Warning($"couldn't apply gun state from player {from}: {ex.Message}");
+            }
+        }
+
+        static bool TooMany(byte from)
+        {
+            var now = Time.realtimeSinceStartup;
+            rate.TryGetValue(from, out var r);
+
+            if (now - r.window > 1f) r = (now, 0);
+            r.count++;
+            rate[from] = r;
+
+            return r.count > 30;
         }
     }
 }

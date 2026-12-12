@@ -1,6 +1,6 @@
 {
   "name": "BLHTFX",
-  "version_number": "1.1.2",
+  "version_number": "1.1.3",
   "website_url": "",
   "description": "Compatibility fix for older weapon packs after the Dec 11 2026 update. Keeps the game's UltEvents security on and only allows safe data helpers. Optional Fusion sync.",
   "dependencies": [

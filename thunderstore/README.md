@@ -15,7 +15,7 @@ The mod only adds three narrow, data-only exceptions that legacy packs need:
 
 | What | Why it's safe |
 |---|---|
-| `System.Data.SqlTypes.*` (e.g. `SqlInt32`) | Plain number structs. Packs use them for ammo/counter math. No I/O, no code loading. |
+| Numeric `System.Data.SqlTypes` (`SqlInt32`, `SqlSingle`, `SqlDouble`...) | Plain number structs. Packs use them for ammo/counter math. No I/O, no code loading. Stream-like SqlTypes (`SqlXml`, `SqlBytes`, `SqlChars`) stay blocked. |
 | `System.Linq.Enumerable` | In-memory list helpers. No I/O, no code loading. |
 | Legacy type-name lists (`DeserializeObject` / `Type.GetType(string, bool)`) | Only turns type names into `Type` objects using the game's own safe resolver. Nothing gets invoked; any later call still goes through the game's blacklist. |
 
@@ -70,7 +70,7 @@ so the pack's effects only work on your side if you have the mod.
 ### RU
 
 Фикс совместимости для старых паков оружия после апдейта BONELAB от 11.12.2026. Защита игры (чёрный список UltEvents)
-**остаётся включённой**. Мод разрешает только безопасную математику (`SqlTypes`, `Linq.Enumerable`) и разбор имён типов,
+**остаётся включённой**. Мод разрешает только безопасную математику (числовые `SqlTypes`, `Linq.Enumerable`) и разбор имён типов,
 а файлы, процессы, сеть, рефлексия и делегаты остаются заблокированными навсегда. В Fusion мод синхронизирует состояние
 оружия и показывает, у кого из игроков его нет.
 

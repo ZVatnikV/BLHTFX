@@ -52,7 +52,7 @@ It adds three narrow, data-only exceptions:
 
 | Allowed again | Why it's safe |
 |---|---|
-| `System.Data.SqlTypes.*` | Plain number structs used for ammo and counter math. No I/O, no code loading. |
+| Numeric `System.Data.SqlTypes` (`SqlInt32`, `SqlSingle`, `SqlDouble`...) | Plain number structs used for ammo and counter math. No I/O, no code loading. `SqlXml`, `SqlBytes`, `SqlChars` stay blocked. |
 | `System.Linq.Enumerable` | In-memory list helpers. No I/O, no code loading. |
 | Legacy type-name lists (`DeserializeObject`, `Type.GetType(string, bool)`) | Only turns type names into `Type` objects through the game's own safe resolver. Nothing gets invoked. |
 
@@ -104,7 +104,7 @@ UltEvent call ──► game: PersistentCall / Reflectors ──► UltEvents.Bl
                                                                    │
                                      blocked? ─── BLHTFX postfix ──┤
                                                                    ▼
-                          type in SqlTypes / Linq.Enumerable?  ──► allow
+                          numeric SqlType / Linq.Enumerable?  ──► allow
                           anything else (IO, Net, Reflection…) ──► stays blocked
 ```
 
@@ -137,7 +137,7 @@ Security concerns: see [SECURITY.md](.github/SECURITY.md).
 **BLHTFX** чинит старые паки оружия, сломанные апдейтом BONELAB от **11.12.2026**: пушки не стреляли, режимы огня и
 глушители не переключались, глючили магазины.
 
-- 🛡️ Защита игры (чёрный список UltEvents) **остаётся включённой**. Мод разрешает только безопасную математику (`SqlTypes`, `Linq.Enumerable`) и разбор имён типов.
+- 🛡️ Защита игры (чёрный список UltEvents) **остаётся включённой**. Мод разрешает только безопасную математику (числовые `SqlTypes`, `Linq.Enumerable`) и разбор имён типов.
 - 🚫 Файлы, процессы, сеть, рефлексия и делегаты заблокированы навсегда, их нельзя открыть даже через конфиг.
 - 🌐 В Fusion мод синхронизирует состояние оружия и показывает, у кого из игроков его нет. Ставить мод нужно **всем игрокам**.
 

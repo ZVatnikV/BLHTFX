@@ -1,4 +1,4 @@
-// BLHTFX вЂ” Copyright (c) 2026 Hanchik
+// BLHTFX - Copyright (c) 2026 Hanchik
 // Licensed under the MIT License (see LICENSE). Free to use, modify and redistribute
 // anywhere, as long as this copyright notice crediting Hanchik is kept.
 using System;
@@ -23,7 +23,7 @@ namespace BLHTFX
     /// </summary>
     public class Main : MelonMod
     {
-        public const string Version = "1.1.2";
+        public const string Version = "1.1.3";
         internal static MelonLogger.Instance Log;
         private static MelonPreferences_Entry<bool> _fusionSync;
         private static MelonPreferences_Entry<bool> _enabled;
@@ -105,6 +105,11 @@ namespace BLHTFX
                     _reflectorsGetType2 = il2Reflectors.GetMethod("GetType", args);
                 }
                 catch (Exception e) { Log.Warning("Reflectors.GetType(string,bool) lookup failed: " + e.Message); }
+                if (_reflectorsGetType2 == null) Log.Warning("Reflectors.GetType(string,bool) not found: legacy Type.GetType(string,bool) redirect disabled");
+            }
+            else
+            {
+                Log.Warning("UltEvents.Reflectors not found: legacy type-list handling disabled");
             }
 
             if (persistentCall != null && _reflectorsGetType2 != null)

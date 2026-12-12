@@ -63,7 +63,7 @@ try {
     $owner = $me.login
     Write-Host "`nLogged in as $owner" -ForegroundColor Green
     $vis = if ($Private) { 'PRIVATE' } else { 'PUBLIC' }
-    $ok = Read-Host "Create $vis repo https://github.com/$owner/$RepoName and upload $($files.Count) files + release v$Version? (y/n)"
+    $ok = Read-Host "Create $vis repo https://github.com/$owner/$RepoName and upload $($files.Count) files + release v${Version}? (y/n)"
     if ($ok -ne 'y') { Write-Host 'Cancelled.'; return }
 
     # repo

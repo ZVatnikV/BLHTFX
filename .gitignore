@@ -1,0 +1,13 @@
+# build output
+bin/
+obj/
+dist/
+*.user
+*.suo
+.vs/
+.idea/
+*.pdb
+
+# OS
+Thumbs.db
+.DS_Store

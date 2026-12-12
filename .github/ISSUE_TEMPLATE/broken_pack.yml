@@ -1,0 +1,35 @@
+name: 🔫 Broken weapon pack
+description: A pack still doesn't work with BLHTFX installed
+labels: ["pack-support"]
+body:
+  - type: input
+    id: pack
+    attributes:
+      label: Pack name and link
+      placeholder: "Bonewar Cold Weapon Pack — https://mod.io/..."
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What's broken?
+      placeholder: "Gun doesn't fire / fire-mode switch does nothing / magazine won't insert..."
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Blocked types from the log
+      description: Copy every line with `still blocked (game blacklist)` from `MelonLoader/Latest.log`.
+      render: text
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      placeholder: "BLHTFX 1.1.2, MelonLoader 0.7.3, LabFusion 1.14.3"
+  - type: checkboxes
+    id: fusion
+    attributes:
+      label: Multiplayer
+      options:
+        - label: The problem only happens in Fusion
